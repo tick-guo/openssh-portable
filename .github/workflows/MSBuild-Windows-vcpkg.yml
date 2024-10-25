@@ -1,0 +1,211 @@
+# 借用项目原始流水线：.azdo/ci.yml + .azdo/templates/*
+#   原流程 = 阶段一 BuildDependencies（vcpkg 装 zlib/libressl/libfido2/libcbor）
+#           + 阶段二 Build（Invoke-AzDOBuild → msbuild Win32-OpenSSH.sln）
+# 这里把这两段搬到 GitHub Actions：先装 vcpkg 依赖，再 msbuild，最后签名/打包/发布。
+# 关键点：contrib/win32/openssh/*.vcxproj 里 VcpkgEnableManifest=true，
+#         且 lib 目录硬指向 vcpkg_installed\<triplet>\<triplet>\bin，
+#         全新 runner 上没有 vcpkg_installed 就会在编译阶段直接失败。
+
+name: MSBuild-Windows (vcpkg + msbuild)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "latestw_all" ]
+  pull_request:
+    branches: [ "latestw_all" ]
+
+env:
+  VCPKG_TRIPLET: x64-custom
+  VCPKG_SRC_DIR: ${{ github.workspace }}\vcpkg-src
+  VCPKG_CACHE_DIR: ${{ github.workspace }}\vcpkg-cache
+  VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}\\vcpkg-cache,readwrite"
+
+permissions:
+  # 发布到 release 需要写权限
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    environment: pfx_key
+    timeout-minutes: 120
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # 取代原来的 ChristopheLav/windows-sdk-install：镜像自带 10.0.26100，缺了就直接报错更直观
+    - name: 检查 VS 2026 / Windows SDK
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib'
+        $sdks = Get-ChildItem -Path $sdkRoot -Directory | Select-Object -ExpandProperty Name
+        Write-Host "可用 SDK: $($sdks -join ', ')"
+        if (-not ($sdks -contains '10.0.26100.0')) {
+          throw '缺少 Windows SDK 10.0.26100.0（paths.targets 里写死的版本）'
+        }
+
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vsPath = & $vswhere -products * -version '[18.0,19.0)' `
+          -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+          -property installationPath | Select-Object -First 1
+        if (-not $vsPath) { throw '未找到 Visual Studio 2026 (18.x) + x64 C++ 工具集' }
+        Write-Host "VS: $vsPath"
+
+        # vcpkg triplet 指定 v145 toolset，必须指到 VS 2026，否则找不到编译器
+        "VCPKG_VISUAL_STUDIO_PATH=$vsPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    # 原先是 bash -x .github/workflows/bashtool.sh，这里内联，不再依赖 bash/gawk/sed
+    - name: 组装版本号
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $rcPath = 'contrib/win32/openssh/version.rc'
+        $rc = Get-Content -LiteralPath $rcPath -Raw
+        if ($rc -notmatch 'FILEVERSION\s+([\d,\s]+)') {
+          throw "在 $rcPath 里找不到 FILEVERSION"
+        }
+        # 等价于 awk '{print $2}' + sed 's/,/./g'：10,5,0,0 -> 10.5.0.0
+        $version = ($matches[1] -replace '\s', '' -replace ',', '.')
+        # 等价于 date '+%F_%T' 再去掉 : 和 -：20261205_123456
+        $curTime = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $tagName = "$version-$curTime"
+        $name    = "OpenSSH-Win64 $tagName"
+
+        @(
+          "name=$name"
+          "tag_name=$tagName"
+          "zip_name=Win32-OpenSSH-$tagName"
+        ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+        Write-Host "version = $version"
+        Write-Host "tag_name = $tagName"
+
+    - name: Add msbuild to PATH
+      uses: microsoft/setup-msbuild@v2
+      with:
+        vs-version: '[18.0,19.0)'
+        msbuild-architecture: x64
+
+    # 借 .azdo/templates/install-vcpkg-dependencies.yml：克隆 + bootstrap + integrate install
+    - name: 准备 vcpkg
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vcpkgDir = "$env:VCPKG_SRC_DIR"
+        if (-not (Test-Path $vcpkgDir)) {
+          # 必须是完整克隆：manifest 的 builtin-baseline(a345bbd) 和旧版 port 树
+          # 都要从历史里 read-tree，浅克隆会报 "failed to unpack tree object"
+          git clone https://github.com/microsoft/vcpkg $vcpkgDir
+          if ($LASTEXITCODE -ne 0) { throw 'git clone vcpkg 失败' }
+        }
+        else {
+          # 兼容之前留下的浅克隆目录
+          $shallow = git -C $vcpkgDir rev-parse --is-shallow-repository
+          if ($shallow -eq 'true') { git -C $vcpkgDir fetch --unshallow }
+        }
+        Push-Location $vcpkgDir
+        & .\bootstrap-vcpkg.bat -disableMetrics
+        if ($LASTEXITCODE -ne 0) { throw 'bootstrap-vcpkg 失败' }
+        & .\vcpkg.exe integrate install
+        Pop-Location
+        "VCPKG_ROOT=$vcpkgDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        $vcpkgDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+    - name: 缓存 vcpkg 二进制包
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.VCPKG_CACHE_DIR }}
+        key: vcpkg-${{ env.VCPKG_TRIPLET }}-${{ hashFiles('contrib/win32/openssh/vcpkg.json', 'contrib/win32/openssh/vcpkg_triplets/*', 'contrib/win32/openssh/vcpkg_overlay_ports/**') }}
+        restore-keys: |
+          vcpkg-${{ env.VCPKG_TRIPLET }}-
+
+    # 借 .azdo/ci.yml 的 BuildDependencies（InstallDeps_x64）
+    - name: 安装 vcpkg 依赖 (x64-custom)
+      shell: pwsh
+      working-directory: contrib/win32/openssh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory -Force -Path $env:VCPKG_CACHE_DIR | Out-Null
+        & "$env:VCPKG_ROOT\vcpkg.exe" install `
+          --triplet $env:VCPKG_TRIPLET `
+          --overlay-triplets=.\vcpkg_triplets `
+          --overlay-ports=.\vcpkg_overlay_ports
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg install 失败，退出码 $LASTEXITCODE" }
+        Get-ChildItem -Path .\vcpkg_installed -Directory | Select-Object -ExpandProperty Name
+
+    # 借 .azdo 的 Invoke-AzDOBuild：内部就是 msbuild sln /t:Rebuild
+    - name: 编译 Win32-OpenSSH
+      shell: cmd
+      run: |
+        echo VS_DIR=%CD%>> %GITHUB_ENV%
+        set VS_DIR=%CD%
+        git branch -vv
+        MSBuild contrib\win32\openssh\Win32-OpenSSH.sln -t:Rebuild -p:Configuration=Release;Platform=x64 -m
+        if %ERRORLEVEL% NEQ 0 ( echo build failed && exit 1 )
+        echo 编译完成，查看产物
+        tree /f bin
+        mkdir bin\x64\release 2>nul
+        cd bin\x64\release
+        del /q *.pdb 2>nul
+        cd %VS_DIR%
+
+    - name: 数字签名
+      shell: pwsh
+      run: |
+        # signtool 只能签 PE / 脚本类文件；LICENSE.txt、moduli、NOTICE.txt、*.man、
+        # sshd_config_default 这类原样拷进 Release 的文本文件会让它整体返回非零，
+        # 所以这里按扩展名过滤，只签能签的，任何可签文件失败才让步骤失败。
+        $signableExt = @('.exe', '.dll', '.sys', '.ps1', '.psd1', '.psm1', '.cat', '.cmd', '.vbs', '.js', '.msi')
+        $files = Get-ChildItem -Path .\bin\x64\Release\* -File |
+                 Where-Object { $signableExt -contains $_.Extension.ToLower() }
+        $skipped = Get-ChildItem -Path .\bin\x64\Release\* -File |
+                   Where-Object { $signableExt -notcontains $_.Extension.ToLower() }
+
+        Write-Host "可签名文件 $($files.Count) 个；跳过 $($skipped.Count) 个：$($skipped.Name -join ', ')"
+
+        if ($files.Count -eq 0) { throw 'Release 目录里没有可签名的文件' }
+
+        & .\.github\workflows\mydata\signtool.exe sign /fd SHA256 `
+            /f .\.github\workflows\mydata\tick.pfx /p ${{ secrets.PFX_PASS }} `
+            /t http://timestamp.digicert.com /debug $files.FullName
+        if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败，退出码 $LASTEXITCODE" }
+        Write-Host "签名完成：$($files.Count) 个文件"
+
+    - name: 压缩打包
+      shell: pwsh
+      run: |
+        $zip = "Win64-OpenSSH-$env:tag_name.zip"
+        if (Test-Path $zip) { Remove-Item $zip -Force }
+        & 7z a -tzip $zip .\bin\x64\Release\*
+        if ($LASTEXITCODE -ne 0) { throw '7z 打包失败' }
+        Get-Item $zip | Select-Object Name, Length
+
+    - name: 编译产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: OpenSSH-Win64-${{ env.tag_name }}
+        path: |
+          bin
+          Win64-OpenSSH-${{ env.tag_name }}.zip
+
+    - name: 失败时上传构建日志
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-log-${{ github.run_id }}
+        path: contrib/win32/openssh/OpenSSHReleasex64.log
+        if-no-files-found: ignore
+
+    - name: 发布到 Release
+      uses: softprops/action-gh-release@v2
+      with:
+        name: ${{ env.name }}
+        tag_name: ${{ env.tag_name }}
+        draft: false
+        prerelease: false
+        files: Win64-OpenSSH-${{ env.tag_name }}.zip
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
