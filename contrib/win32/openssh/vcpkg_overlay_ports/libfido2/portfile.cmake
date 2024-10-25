@@ -9,6 +9,11 @@ vcpkg_from_github(
         "modify_output_name.patch"
 )
 
+# Fix u2f.c(530): error C2220: the following warning is treated as an error
+# \src\u2f.c(530): warning C4815: 'attcred_raw': flexible array member in object will have no elements
+vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt"
+    "-MP -W4 -WX" "-MP -W4 -WX -wd4815")
+
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "static" LIBFIDO2_BUILD_STATIC)
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "dynamic" LIBFIDO2_BUILD_SHARED)
 
