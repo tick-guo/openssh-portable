@@ -177,6 +177,20 @@ jobs:
     - name: 压缩打包
       shell: pwsh
       run: |
+        # 打包前清掉单元测试产物目录（unittest-bitmap / -crypto / -sshkey ...）
+        # 它们和 exe 一起被 sln 输出到 Release 根下，最终包里不需要
+        $releaseDir = 'bin\x64\Release'
+        $testDirs = Get-ChildItem -Path $releaseDir -Directory -Filter 'unittest-*'
+        foreach ($d in $testDirs) {
+          Remove-Item -LiteralPath $d.FullName -Recurse -Force
+        }
+        if ($testDirs.Count -eq 0) {
+          Write-Warning 'Release 目录下没有 unittest-* 目录（可能已被清理或未被编译出来）'
+        } else {
+          Write-Host "已删除 $($testDirs.Count) 个 unittest 目录：$(($testDirs.Name) -join ', ')"
+        }
+        Write-Host "剩余条目：$((Get-ChildItem -Path $releaseDir).Count)"
+
         $zip = "Win64-OpenSSH-$env:tag_name.zip"
         if (Test-Path $zip) { Remove-Item $zip -Force }
         & 7z a -tzip $zip .\bin\x64\Release\*
