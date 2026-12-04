@@ -1,9 +1,9 @@
 name: MSBuild-Windows(废弃)
 
 on:
-  push:
+#  push:
 #    branches: [ "latestw_all" ]
-  pull_request:
+#  pull_request:
 #    branches: [ "latestw_all" ]
   workflow_dispatch:
   
