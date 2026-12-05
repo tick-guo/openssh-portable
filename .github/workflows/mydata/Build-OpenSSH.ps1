@@ -41,6 +41,54 @@ $Rebuild = $false
 Write-Host "VCPKG_TRIPLET = $env:VCPKG_TRIPLET"
 Write-Host "VCPKG_SRC_DIR = $env:VCPKG_SRC_DIR"
 
+# ================================================================ 函数
+$vcpkgJson     = Join-Path $RepoRoot 'contrib\win32\openssh\vcpkg.json'
+$vcpkgBaseline = '486a3d0c50d99d9a58d1bbe479a846f62d831c6f'
+
+# 备份 + 把 vcpkg.json 的 builtin-baseline 换成指定值（幂等：已是目标值就只记状态）
+function Set-VcpkgBaseline {
+    param(
+        [Parameter(Mandatory)][string]$JsonPath,
+        [Parameter(Mandatory)][string]$Baseline
+    )
+
+    if (-not (Test-Path -LiteralPath $JsonPath)) { throw "找不到 $JsonPath" }
+
+    $bak = "$JsonPath.bak"
+    # 上次异常退出留下的备份先复原，避免在带补丁的内容上再改
+    if (Test-Path -LiteralPath $bak) {
+        Write-Warning "发现上次残留的备份，先复原 $JsonPath"
+        Copy-Item -LiteralPath $bak -Destination $JsonPath -Force
+        Remove-Item -LiteralPath $bak -Force
+    }
+
+    $text = Get-Content -LiteralPath $JsonPath -Raw
+    if ($text -notmatch '"builtin-baseline"\s*:\s*"([0-9a-f]{40})"') {
+        throw "在 $JsonPath 里找不到 builtin-baseline"
+    }
+    $script:vcOldBaseline = $matches[1]
+    $script:vcJsonPath    = $JsonPath
+
+    Copy-Item -LiteralPath $JsonPath -Destination $bak -Force
+    $patched = $text -replace '("builtin-baseline"\s*:\s*")[0-9a-f]{40}(")', "`${1}$Baseline`${2}"
+    if ($patched -ne $text) {
+        Set-Content -LiteralPath $JsonPath -Value $patched -NoNewline -Encoding utf8
+    }
+    Write-Host "builtin-baseline: $script:vcOldBaseline -> $Baseline"
+}
+
+# 从备份复原 builtin-baseline（没有备份时静默跳过）
+function Restore-VcpkgBaseline {
+    if (-not $script:vcJsonPath) { return }
+
+    $bak = "$script:vcJsonPath.bak"
+    if (Test-Path -LiteralPath $bak) {
+        Copy-Item -LiteralPath $bak -Destination $script:vcJsonPath -Force
+        Remove-Item -LiteralPath $bak -Force
+        Write-Host "builtin-baseline 已复原为 $script:vcOldBaseline"
+    }
+}
+
 # ================================================================ [1] 检查 VS 2026 / Windows SDK
 Write-Host "=== [1] 检查 VS 2026 / Windows SDK ===" -ForegroundColor Cyan
 
@@ -144,27 +192,7 @@ git -C $vcpkgDir rev-list --count HEAD 2>$null | ForEach-Object { Write-Host "�
 # --- 3.0 临时改 manifest 的 builtin-baseline，让版本解析落在新基线上
 # （浅克隆只到 2026-01-01，原来的 a345bbd 基线取不到 tree）
 # 补丁在 [4] 结束时复原；若脚本中途异常退出，下次运行会先自动复原。
-$vcpkgJson    = Join-Path $RepoRoot 'contrib\win32\openssh\vcpkg.json'
-$vcpkgJsonBak = "$vcpkgJson.bak"
-$vcpkgBaseline = '486a3d0c50d99d9a58d1bbe479a846f62d831c6f'
-
-if (-not (Test-Path -LiteralPath $vcpkgJson)) { throw "找不到 $vcpkgJson" }
-if (Test-Path -LiteralPath $vcpkgJsonBak) {
-    Write-Warning "发现上次残留的备份，先复原 $vcpkgJson"
-    Copy-Item -LiteralPath $vcpkgJsonBak -Destination $vcpkgJson -Force
-    Remove-Item -LiteralPath $vcpkgJsonBak -Force
-}
-
-$vcpkgJsonText = Get-Content -LiteralPath $vcpkgJson -Raw
-if ($vcpkgJsonText -notmatch '"builtin-baseline"\s*:\s*"([0-9a-f]{40})"') {
-    throw "在 $vcpkgJson 里找不到 builtin-baseline"
-}
-$oldBaseline = $matches[1]
-
-Copy-Item -LiteralPath $vcpkgJson -Destination $vcpkgJsonBak -Force
-$patched = $vcpkgJsonText -replace '("builtin-baseline"\s*:\s*")[0-9a-f]{40}(")', "`${1}$vcpkgBaseline`${2}"
-Set-Content -LiteralPath $vcpkgJson -Value $patched -NoNewline -Encoding utf8
-Write-Host "builtin-baseline: $oldBaseline -> $vcpkgBaseline（备份 $vcpkgJsonBak）"
+Set-VcpkgBaseline -JsonPath $vcpkgJson -Baseline $vcpkgBaseline
 
 Push-Location $vcpkgDir
 try {
@@ -232,11 +260,7 @@ finally {
     Write-Host ("耗时: {0:hh\:mm\:ss}（{1:N1} 分钟）" -f $elapsed, $elapsed.TotalMinutes)
 
     # 复原 manifest 的 builtin-baseline
-    if (Test-Path -LiteralPath $vcpkgJsonBak) {
-        Copy-Item -LiteralPath $vcpkgJsonBak -Destination $vcpkgJson -Force
-        Remove-Item -LiteralPath $vcpkgJsonBak -Force
-        Write-Host "builtin-baseline 已复原为 $oldBaseline"
-    }
+    Restore-VcpkgBaseline
 }
 Write-Host "[4] 完成" -ForegroundColor Green
 
@@ -258,10 +282,18 @@ $buildTarget  = if ($Rebuild) { '/t:Rebuild' } else { '/t:Build' }
 $buildMode    = if ($Rebuild) { 'Rebuild（全量）' } else { 'Build（增量）' }
 Write-Host "编译方式: $buildMode"
 
-# /p:VcpkgRoot 显式指明 vcpkg 根目录，避免依赖用户级 integrate 注册
-& $msbuildPath $SolutionFile $buildTarget "/p:Configuration=$Configuration" "/p:Platform=$Platform" `
-    "/p:VcpkgRoot=$vcpkgDir" /m /nologo /fl "/flp:LogFile=$buildLog;Append;Verbosity=normal"
-$msbuildExit = $LASTEXITCODE
+# MSBuild 的 manifest 模式会重新读取 vcpkg.json，同样需要一个能解析的 baseline
+Set-VcpkgBaseline -JsonPath $vcpkgJson -Baseline $vcpkgBaseline
+
+try {
+    # /p:VcpkgRoot 显式指明 vcpkg 根目录，避免依赖用户级 integrate 注册
+    & $msbuildPath $SolutionFile $buildTarget "/p:Configuration=$Configuration" "/p:Platform=$Platform" `
+        "/p:VcpkgRoot=$vcpkgDir" /m /nologo /fl "/flp:LogFile=$buildLog;Append;Verbosity=normal"
+    $msbuildExit = $LASTEXITCODE
+}
+finally {
+    Restore-VcpkgBaseline
+}
 
 $buildEnd = Get-Date
 $elapsed = $buildEnd - $buildStart
