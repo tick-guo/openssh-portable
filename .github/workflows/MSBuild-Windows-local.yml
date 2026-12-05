@@ -11,6 +11,7 @@ on:
 jobs:
   build:
     runs-on: windows-2025-vs2026
+    environment: pfx_key
     env:
       VCPKG_TRIPLET: x64-custom
       VCPKG_SRC_DIR: ${{ github.workspace }}\vcpkg-src
@@ -18,7 +19,7 @@ jobs:
       PFX_PASS: ${{ secrets.PFX_PASS }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 运行 Build-OpenSSH.ps1
         shell: pwsh
@@ -29,7 +30,7 @@ jobs:
 
       - name: 上传产物
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Win64-OpenSSH-${{ github.run_id }}
           path: |
@@ -39,7 +40,7 @@ jobs:
 
       - name: 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-log-${{ github.run_id }}
           path: |
