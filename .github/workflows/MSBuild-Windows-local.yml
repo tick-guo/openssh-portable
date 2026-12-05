@@ -1,0 +1,49 @@
+# 直接用 .github/workflows/mydata/Build-OpenSSH.ps1 跑完整流程（编译 + 签名 + 打包），
+# 只上传构建产物，不创建 Release。
+name: Build-OpenSSH (local script)
+
+on:
+  workflow_dispatch:
+  #push:
+  #  branches:
+  #    - latestw_all
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    env:
+      VCPKG_TRIPLET: x64-custom
+      VCPKG_SRC_DIR: ${{ github.workspace }}\vcpkg-src
+      VCPKG_CACHE_DIR: ${{ github.workspace }}\vcpkg-cache
+      PFX_PASS: ${{ secrets.PFX_PASS }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 运行 Build-OpenSSH.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\.github\workflows\mydata\Build-OpenSSH.ps1
+          if ($LASTEXITCODE -ne 0) { throw "脚本退出码 $LASTEXITCODE" }
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Win64-OpenSSH-${{ github.run_id }}
+          path: |
+            bin/*.zip
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            .github/workflows/mydata/*.log
+            vcpkg-src/buildtrees/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
