@@ -218,7 +218,7 @@ jobs:
       with:
         name: ${{ env.name }}
         tag_name: ${{ env.tag_name }}
-        draft: false
+        draft: true
         prerelease: false
         files: Win64-OpenSSH-${{ env.tag_name }}.zip
       env:
