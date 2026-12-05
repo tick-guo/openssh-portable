@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     # 取代原来的 ChristopheLav/windows-sdk-install：镜像自带 10.0.26100，缺了就直接报错更直观
     - name: 检查 VS 2026 / Windows SDK
@@ -198,7 +198,7 @@ jobs:
         Get-Item $zip | Select-Object Name, Length
 
     - name: 编译产物
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: OpenSSH-Win64-${{ env.tag_name }}
         path: |
@@ -207,7 +207,7 @@ jobs:
 
     - name: 失败时上传构建日志
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: build-log-${{ github.run_id }}
         path: contrib/win32/openssh/OpenSSHReleasex64.log
