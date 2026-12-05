@@ -1,6 +1,6 @@
 # 直接用 .github/workflows/mydata/Build-OpenSSH.ps1 跑完整流程（编译 + 签名 + 打包），
 # 只上传构建产物，不创建 Release。
-name: Build-OpenSSH (local script)
+name: Build-OpenSSH (Build-OpenSSH.ps1全程编译)
 
 on:
   workflow_dispatch:
